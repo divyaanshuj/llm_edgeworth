@@ -1,5 +1,9 @@
 from ast import literal_eval
 import os
+from dotenv import load_dotenv
+
+# Load environment variables from .env file
+load_dotenv()
 
 import anthropic
 import openai
@@ -21,6 +25,7 @@ OPENAI_API_KEY_NAME = "OPENAI_API_KEY_ECON_EVALS"
 OPENAI_O1_API_KEY_NAME = OPENAI_API_KEY_NAME
 ANTHROPIC_API_KEY_NAME = "ANTHROPIC_API_KEY_ECON_EVALS"
 GOOGLE_API_KEY_NAME = "GOOGLE_API_KEY_ECON_EVALS"
+OPENROUTER_API_KEY_NAME = "OPENROUTER_API_KEY"
 
 MAX_RETRY_ATTEMPTS = 20  # Set this to 10 or 20 for large experiments
 ANTHROPIC_MODELS = [
@@ -42,7 +47,28 @@ GOOGLE_MODELS = [
     "gemini-1.5-pro-002",
 ]
 
-ALL_MODELS = ANTHROPIC_MODELS + OPENAI_MODELS + GOOGLE_MODELS
+# OpenRouter models (with tool support status)
+OPENROUTER_MODELS = [
+    # Models WITH tool calling support (verified)
+    "openai/gpt-4o-mini",                     # GPT-4o Mini via OpenRouter - TOOLS ✅
+    "anthropic/claude-3-haiku:beta",          # Claude Haiku via OpenRouter - TOOLS ✅  
+    "google/gemini-flash-1.5",                # Gemini Flash via OpenRouter - TOOLS ✅
+    # Models WITHOUT tool support (text only)
+    "qwen/qwen-2.5-7b-instruct",             # Fast and cheap - NO TOOLS ❌
+    "meta-llama/llama-3.1-8b-instruct:free",  # Free model - NO TOOLS ❌
+    "microsoft/wizardlm-2-8x22b",             # Cheap and capable - UNKNOWN
+    "meta-llama/llama-3.2-3b-instruct:free", # Smaller free model - NO TOOLS ❌
+    "nousresearch/hermes-3-llama-3.1-8b:free", # Alternative free model - NO TOOLS ❌
+]
+
+# Models that support tool calling (for experiments requiring tools)
+OPENROUTER_MODELS_WITH_TOOLS = [
+    "openai/gpt-4o-mini",
+    "anthropic/claude-3-haiku:beta", 
+    "google/gemini-flash-1.5",
+]
+
+ALL_MODELS = ANTHROPIC_MODELS + OPENAI_MODELS + GOOGLE_MODELS + OPENROUTER_MODELS
 
 
 def get_system_name(model: str) -> Literal["system", "developer", "user"]:
@@ -75,6 +101,15 @@ def _get_openai_client(model: str):
 @lru_cache()
 def _get_anthropic_client():
     return anthropic.Anthropic(api_key=os.getenv(ANTHROPIC_API_KEY_NAME))
+
+
+@lru_cache()
+def _get_openrouter_client():
+    assert OPENROUTER_API_KEY_NAME in os.environ, f"Must set {OPENROUTER_API_KEY_NAME}"
+    return openai.OpenAI(
+        base_url="https://openrouter.ai/api/v1",
+        api_key=os.getenv(OPENROUTER_API_KEY_NAME),
+    )
 
 
 def _get_google_client(
@@ -523,6 +558,58 @@ def call_openai(
     stop=stop_after_attempt(MAX_RETRY_ATTEMPTS),
     wait=wait_random_exponential(),
     retry=retry_if_not_exception_type(
+        openai.BadRequestError
+    ),  # this means too many tokens
+)
+def call_openrouter(
+    *,
+    model: str,
+    messages: dict[str, str],
+    system: str = "",
+    temperature: float = 0,
+    max_tokens: int = 4096,
+    max_completion_tokens: int = 100000,
+    tools: list[dict[str, Any]] = None,
+    tool_choice: dict | None = None,
+) -> tuple[dict[str, Any], str, dict[str, Any]]:
+    assert model in OPENROUTER_MODELS
+    openrouter_client = _get_openrouter_client()
+    # Allow tools without tool_choice (defaults to auto)
+    tool_args = {"tools": tools} if tools else {}
+    tool_choice_args = {"tool_choice": tool_choice} if tool_choice else {}
+    
+    # OpenRouter uses system messages like OpenAI
+    messages = [{"role": "system", "content": system}, *messages]
+    completion = openrouter_client.chat.completions.create(
+        model=model,
+        messages=messages,
+        temperature=temperature,
+        max_tokens=max_tokens,
+        **tool_args,
+        **tool_choice_args,
+    ).to_dict()
+
+    assert "choices" in completion
+    response = completion["choices"][0]["message"]["content"] or ""
+
+    log = {
+        "model": model,
+        "system": system,
+        "tools": tools,
+        "tool_choice": tool_choice,
+        "messages": messages,
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+        "response": response,
+        "completion": completion,
+    }
+    return log, response, completion
+
+
+@retry(
+    stop=stop_after_attempt(MAX_RETRY_ATTEMPTS),
+    wait=wait_random_exponential(),
+    retry=retry_if_not_exception_type(
         anthropic.BadRequestError
     ),  # this means too many tokens
 )
@@ -727,6 +814,30 @@ def call_llm(
                 google_completion=completion,
                 model=model,
             ),
+        )
+
+    elif model in OPENROUTER_MODELS:
+        converted_tools = convert_anthropic_tools_to_openai_tools(tools)
+        converted_tool_choice = convert_anthropic_tool_choice_to_openai_tool_choice(
+            tool_choice
+        )
+        converted_messages = convert_anthropic_messages_to_openai_messages(messages)
+        try:
+            log, response, completion = call_openrouter(
+                model=model,
+                messages=converted_messages,
+                system=system,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                tools=converted_tools,
+                tool_choice=converted_tool_choice,
+            )
+        except openai.BadRequestError as e:
+            raise e
+        return (
+            log,
+            response,
+            convert_openai_completion_to_anthropic_completion(completion),
         )
 
     elif model in ANTHROPIC_MODELS:
